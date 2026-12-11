@@ -1,0 +1,13 @@
+# 앱 테마를 밝은 테마로 고정한다.
+# 맥·윈도우가 다크 모드면 Streamlit 이 자동으로 어두운 테마를 써서,
+# 이 앱의 밝은 배경 위에 채팅 입력창·상단 바가 검게 나오고 글씨가 거의 안 보였다.
+[theme]
+base = "light"
+primaryColor = "#ff8015"        # 버튼·포커스 테두리 색 (기본 빨강 → 귤색)
+backgroundColor = "#ffefcc"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#222222"
+
+# 상단의 Deploy 버튼 등 개발용 메뉴를 숨긴다 (발표·시연용)
+[client]
+toolbarMode = "viewer"

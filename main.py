@@ -1,21 +1,85 @@
 import streamlit as st
+import time
+import datetime
+import re
 import streamlit.components.v1 as components
 import folium
 from streamlit_folium import st_folium
 import requests
 import numpy as np
 import pandas as pd
+import json
 import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
-# utils 가져오기 
+# [배포용] 화면은 개선본(jeju-restaurant-chatbot)과 같고, 답변을 만드는 로직은 원본 utils/ 를 그대로 쓴다
 from utils.config import model, df, text2_df, config, mapbox_key
+
+
+def _local_img(name: str) -> str:
+    """images/ 안의 이미지를 data URI 로 돌려준다.
+
+    원본은 다른 사람 저장소(gina261)에서 매 rerun 마다 이미지를 받아왔다.
+    그 저장소가 사라지거나 발표장 네트워크가 막히면 화면이 깨지므로 레포 안의 파일을 쓴다.
+    """
+    import base64
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "images", name)
+    with open(path, "rb") as f:
+        return "data:image/png;base64," + base64.b64encode(f.read()).decode()
 from utils.sql_utils import convert_question_to_sql, execute_sql_query_on_df
 from utils.faiss_utils import load_faiss_index, embed_text
 from utils.user_input_detector import detect_emotion_and_context
 from utils.text1_response_generator import generate_response_with_faiss, generate_gemini_response_from_results
 from utils.text2_response_generator import text2faiss, recommend_restaurant_from_subset
 from utils.filter_fixed_inputs import filter_fixed_address_purpose, filter_fixed_datetime_members, filter_fixed_address_purpose_text1
+
+
+# 브라우저 탭 제목·아이콘 (없으면 탭에 'main' 이라고만 보인다)
+st.set_page_config(page_title="제주 맛집 추천 챗봇", page_icon="🍊")
+
+@st.cache_resource
+def load_text1_embeddings(path):
+    """검색형 경로의 임베딩(29MB)을 한 번만 읽는다. 예전엔 질문할 때마다 다시 읽었다."""
+    return np.load(path)
+
+
+def _point_in_ring(x, y, ring):
+    """ray casting: (x=경도, y=위도) 가 다각형 고리 안에 있는가"""
+    inside = False
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / ((yj - yi) or 1e-12) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def region_at(geojson, lat, lng):
+    """클릭 좌표가 들어 있는 지역의 adm_nm. 어느 지역에도 없으면(바다 등) None."""
+    for f in geojson["features"]:
+        g = f["geometry"]
+        polys = g["coordinates"] if g["type"] == "MultiPolygon" else [g["coordinates"]]
+        for poly in polys:
+            # 바깥 고리 안이고 구멍(안쪽 고리) 밖이면 그 지역
+            if _point_in_ring(lng, lat, poly[0]) and not any(_point_in_ring(lng, lat, h) for h in poly[1:]):
+                return f["properties"]["adm_nm"]
+    return None
+
+
+def llm_error_message(e: Exception) -> str:
+    """LLM 호출 실패를 사용자에게 보여줄 문구로 바꾼다. 키 값은 절대 넣지 않는다."""
+    msg = str(e)
+    if "API_KEY_INVALID" in msg or "API key not valid" in msg:
+        return "API 키가 올바르지 않아요. 터미널에서 GOOGLE_API_KEY 를 다시 설정한 뒤 앱을 다시 실행해주세요."
+    if "GOOGLE_API_KEY" in msg:
+        return "API 키가 설정되지 않았어요. 앱을 실행한 터미널에서 GOOGLE_API_KEY 를 설정해주세요."
+    if "503" in msg or "UNAVAILABLE" in msg or "overloaded" in msg.lower():
+        return "지금 AI 서버가 혼잡해요. 잠시 후 다시 질문해주세요."
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
+        return "API 사용량 한도를 넘었어요. 잠시 후 다시 시도하거나 다른 키를 사용해주세요."
+    return "답변을 만드는 중 문제가 생겼어요. 잠시 후 다시 질문해주세요."
 
 
 # 세션 상태에서 페이지 상태를 관리
@@ -29,6 +93,47 @@ if 'chat_history' not in st.session_state:
 # 페이지 이동 함수
 def go_to_next_page():
     st.session_state.page = 'next_page'
+
+
+# 고정질문 세 개가 환영 화면 아래에 전부 쌓여 있어서 본문이 화면 세 개 분량이었다.
+# 스크롤로 찾아 내려가야 했고 어디까지 답했는지가 안 보였다. 환영 화면 다음에
+# 1 → 2 → 3 을 한 번에 하나씩 보여준다.
+#   0 환영 / 1 언제·누구와 / 2 방문 목적 / 3 어디로
+STEP_LAST = 3
+if 'step' not in st.session_state:
+    st.session_state.step = 0
+
+
+def go_step(n):
+    """단계 이동. 0 이면 환영 화면으로 돌아간다."""
+    st.session_state.step = max(0, min(STEP_LAST, n))
+
+
+def kept(options, key, blank="선택 안함"):
+    """단계를 오갈 때 고른 값이 풀리지 않게, 세션에 남은 값의 자리번호를 돌려준다.
+
+    Streamlit 은 이번 실행에서 안 그려진 위젯의 자동 키를 버리므로, 2단계로 넘어갔다가
+    1단계로 돌아오면 1단계 위젯이 처음 상태로 돌아가 있었다. 세션에 따로 담아 둔 값으로
+    index= 를 채워 넣는다. 세션에는 '선택 안함'이 빈 문자열로 담겨 있어 되돌려 준다.
+    """
+    v = st.session_state.get(key, "")
+    if v in ("", None):
+        v = blank
+    return options.index(v) if v in options else 0
+
+
+def step_nav(prev_label="⇦ 이전", next_label="다음 ⇨"):
+    """단계 아래 이전/다음 줄.
+
+    상태를 클릭 뒤에 바꾸면 그 실행은 이미 끝난 뒤라 한 번 더 눌러야 넘어간다.
+    on_click 은 다시 실행되기 전에 불리므로 한 번에 넘어간다 ('채팅 시작'과 같은 이유).
+    """
+    cur = st.session_state.step
+    left, _, right = st.columns([1, 2, 1])
+    with left:
+        st.button(prev_label, on_click=go_step, args=(cur - 1,), key=f"prev{cur}")
+    with right:
+        st.button(next_label, on_click=go_step, args=(cur + 1,), key=f"next{cur}")
     
 # 메인 페이지
 if st.session_state.page == 'main':
@@ -88,29 +193,72 @@ if st.session_state.page == 'main':
             border: none; /* 검은 테두리 없애기 */
         }
 
-        .full-width-banner {
+        /* ── 상단 로고 영역 ──────────────────────────────────────
+           예전엔 가로로 긴 배너 이미지(4536×1722) 전체를 깔았다. 그 이미지는 대부분이 여백이라
+           화면에 맞추면 귤이 작아졌고, 줄인 배너(1~3단계)에서는 이미지 아래쪽의 크림색 곡선이
+           로고 밑에 의미 없는 칸처럼 붙어 보였다. 귤과 글자만 잘라낸 banner_logo.png 를 쓰고,
+           곡선은 CSS 로 그린다. 위쪽 여백(padding-top)을 상단 바 높이보다 크게 두어
+           오른쪽 위 메뉴(⋮) 줄에 로고가 가려지지 않게 한다. */
+        .hero {
             position: relative;
-            background-image: url('https://github.com/gina261/bigcontest_genAI/blob/main/images/banner.png?raw=true');
-            background-size: cover; /* 이미지 크기를 전체 영역에 맞춤 */
-            background-position: center;
-            height: 470px; /* 배너의 높이 설정 */
-            width: 100vw; /* 페이지의 전체 너비를 사용 */
-            margin-left: calc(-50vw + 50%); /* 페이지 중앙 정렬 후 왼쪽으로 이동 */
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: white;
-            z-index: 1;
-            flex-direction: column; /* 세로 방향 정렬을 위한 추가 */
+            width: calc(100vw + 40px);
+            margin-left: calc(-50vw + 50% - 20px);
+            background-color: #ffffff;
+            text-align: center;
+            line-height: 0;
+            padding: 84px 0 110px 0;     /* 아래 110px 중 60px 은 곡선 자리 */
+        }
+        .hero img {
+            display: inline-block;
+            height: clamp(220px, 36vh, 340px);
+            width: auto;
+        }
+        /* 크림색 영역이 둥근 모서리로 올라오는 곡선 */
+        .hero::after {
+            content: "";
+            position: absolute;
+            left: 0; right: 0; bottom: 0;
+            height: 60px;
+            background-color: #ffefcc;
+            border-radius: 60px 60px 0 0;
+        }
+        /* 1~3단계: 로고만 작게, 곡선 없이 */
+        .hero.compact {
+            padding: 68px 0 14px 0;
+        }
+        .hero.compact img {
+            height: 130px;
+        }
+        .hero.compact::after {
+            display: none;
+        }
+        /* '시작하기' 버튼은 안내 문구 아래 가운데에 */
+        .st-key-start_btn [data-testid="stButton"] {
+            justify-content: center !important;
+            padding-right: 0 !important;
+            margin: 36px 0 0 0 !important;
+        }
+        .st-key-start_btn [data-testid="stButton"] button {
+            height: 46px !important;
+            padding: 0 36px !important;
+            border-radius: 23px !important;
+            font-size: 1.05em;
+        }
+        .step-indicator {
+            text-align: center;
+            font-size: 0.95em;
+            color: #9a6b3f;
+            letter-spacing: 0.08em;
+            margin: 18px 0 0 0;
+        }
+        /* 100vw 는 스크롤바 폭까지 계산이 섞여 배너 왼쪽 끝에 크림색 틈이 몇 px 보였다.
+           배너를 양옆으로 조금 더 넓혀 화면 끝까지 덮고, 넘친 부분은 가로 스크롤 없이 잘라낸다. */
+        [data-testid="stMain"] { overflow-x: hidden; }
+        /* 첫 화면 상단 바는 배너와 같은 흰색으로 (크림색 띠가 배너 위에 떠 보였다) */
+        header[data-testid="stHeader"] {
+            background-color: #ffffff;
         }
 
-        /* 배너 텍스트 스타일 */
-        .full-width-banner h1 {
-            font-size: 3em;
-            margin: 0;
-            color: white;
-            text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5); /* 텍스트에 그림자 추가 */
-        }
 
         /* 배경 큰 글씨 */
         .centered-text {
@@ -131,7 +279,7 @@ if st.session_state.page == 'main':
 
         .centered-subtext.last {
             margin-top: -10px;
-            margin-bottom: -20px; /* 마지막 텍스트와 박스 사이의 간격을 추가 */
+            margin-bottom: 0;   /* 예전 -20px 은 아래 박스와 붙이려던 값. 지금은 '시작하기' 버튼과 겹쳐서 0 */
         }
         
         .centered-subtext.first {
@@ -145,7 +293,7 @@ if st.session_state.page == 'main':
 
         /* 박스 스타일 */
         .box {
-            background-image: url('https://github.com/gina261/bigcontest_genAI/blob/main/images/box1.png?raw=true');
+            background-image: url(__IMG_BOX1__);
             background-size: 500px;
             background-position: center; /* 이미지 중앙 정렬 */
             background-repeat: no-repeat; /* 이미지 반복 방지 */
@@ -172,7 +320,7 @@ if st.session_state.page == 'main':
 
         /* 새 박스 스타일 */
         .box-2 {
-            background-image: url('https://github.com/gina261/bigcontest_genAI/blob/main/images/box2.png?raw=true');
+            background-image: url(__IMG_BOX2__);
             background-size: 500px;
             background-position: center;
             background-repeat: no-repeat;
@@ -215,46 +363,59 @@ if st.session_state.page == 'main':
             font-family: 'Pretendard', sans-serif;
             font-weight: 400;
             font-size: 1em;
-            margin-bottom: -25px;
+            margin-bottom: 8px;
         }
         
-        /* Selectbox 내부 옵션의 스타일 변경 */
-        div[data-baseweb="select"] > div {
-            background-color: white !important;
-            color: black !important;
-            border: white !important;
-            border-radius: 25px;
-            height: 50px;
-            display: flex;
-            align-items: center; /* 텍스트를 수직 중앙 정렬 */
-            padding-left: 10px; /* 텍스트 왼쪽 패딩 추가 */
+        /* ── 스크롤하면 차례로 나타나기 ─────────────────────────────
+           CSS 스크롤 애니메이션(animation-timeline: view())을 지원하는 브라우저
+           (Chrome·Edge·최신 Safari)에서만 동작하고, 지원하지 않으면 그냥 다 보인다. */
+        @keyframes jeju-reveal {
+            from { opacity: 0; transform: translateY(48px); }
+            to   { opacity: 1; transform: none; }
+        }
+        @supports (animation-timeline: view()) {
+            .centered-text, .centered-subtext, .box, .box-2,
+            [data-testid="stHorizontalBlock"],
+            [data-testid="stElementContainer"]:has(iframe),
+            .box_whatIsSelected {
+                animation: jeju-reveal linear both;
+                animation-timeline: view();
+                animation-range: entry 0% entry 90%;
+            }
         }
 
-        /* Selectbox 크기 조정 */
-        .stSelectbox div[data-baseweb="select"] {
-            max-width: 250px;  /* selectbox의 최대 너비 설정 */
-            margin-bottom: 20px;  /* selectbox와 아래 내용 간의 간격 설정 */
-        }
-        
-        /* 날짜 선택 박스의 외부 회색 컨테이너 제거 */
-        .stDateInput div {
-            background-color: transparent !important; /* 배경색 투명하게 */
-            box-shadow: none !important; /* 그림자 제거 */
-            border: transparent !important;
-        }
-        
-        /* 날짜 선택 박스 내부 스타일 */
-        input[type='text'] {
-            background-color: white !important; /* 내부 배경을 흰색으로 설정 */
-            color: black !important;
-            border: white !important;
-            border-radius: 25px;
-            height: 50px !important; /* 높이를 50px로 설정 */
-            display: flex;
+        /* ── 입력 위젯 ──────────────────────────────────────────────
+           Streamlit 1.5x 이후 selectbox · date_input 내부 구조가 바뀌어
+           예전 선택자(div[data-baseweb="select"], .stDateInput div, input[type='text'])가
+           맞지 않는다. 특히 input[type='text'] 가 selectbox 안의 입력칸까지 잡아
+           회색 테두리 안에 흰 알약 모양이 겹쳐 보였고, .stDateInput div 투명 처리 때문에
+           날짜 칸이 테두리 없는 글자로만 보여 선택할 수 없는 것처럼 보였다. */
+
+        /* selectbox · date_input 의 바깥 상자: 흰 알약 모양 */
+        [data-testid="stSelectbox"] [role="group"],
+        [data-testid="stDateInput"] > div {
+            background-color: white !important;
+            border: none !important;
+            border-radius: 25px !important;
+            box-shadow: none !important;
+            min-height: 50px;
+            max-width: 250px;
+            padding-left: 12px;
             align-items: center;
-            padding-left: 20px !important;
         }
-        
+        /* 바깥 상자 안쪽 요소는 배경 없이 */
+        [data-testid="stSelectbox"] [role="group"] input,
+        [data-testid="stDateInput"] > div * {
+            background-color: transparent !important;
+            border: none !important;
+            box-shadow: none !important;
+            color: black !important;
+        }
+        [data-testid="stSelectbox"],
+        [data-testid="stDateInput"] {
+            margin-bottom: 12px;
+        }
+
         .box_whatIsSelected {
             background-color: white;
             border-radius: 25px;
@@ -315,6 +476,13 @@ if st.session_state.page == 'main':
             min-height: 10px;
         }
         
+        div [data-testid="stElementContainer"]:has(> [data-testid="stButton"]) {
+            width: 100% !important;
+        }
+        div [data-testid="stButton"] button {
+            width: auto !important;
+            flex: 0 0 auto;
+        }
         div [data-testid="stButton"] {
             display: flex;
             justify-content: flex-end;
@@ -324,6 +492,18 @@ if st.session_state.page == 'main':
         
         
         /* 하단 채팅모양 */
+        /* '채팅 시작' 줄은 화면 아래에 붙어 있게 한다. 지도에서 지역을 고른 뒤
+           스크롤하지 않고 바로 누를 수 있다. */
+        /* 컨테이너를 감싼 래퍼에 붙여야 한다(래퍼 높이가 컨테이너와 같아 컨테이너 자체는 움직일 공간이 없다) */
+        div[data-testid="stLayoutWrapper"]:has(> .st-key-start_bar),
+        div[data-testid="stElementContainer"]:has(> .st-key-start_bar) {
+            position: sticky;
+            bottom: 12px;
+            z-index: 20;
+        }
+        .st-key-start_bar .box_chatshape {
+            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+        }
         .box_chatshape {
             background-color: white;
             border-radius: 25px;
@@ -345,261 +525,334 @@ if st.session_state.page == 'main':
         
         
         </style>
-        """,
+        """.replace("__IMG_BOX1__", _local_img("box1.png"))
+           .replace("__IMG_BOX2__", _local_img("box2.png")),
         unsafe_allow_html=True
     )
 
     # HTML for the full-width banner and the centered texts below it
     st.markdown(
-        """
-        <div class="full-width-banner">
-            <h1></h1>
+        f"""
+        <div class="hero{'' if st.session_state.step == 0 else ' compact'}">
+            <img src="__IMG_LOGO__" alt="Welcome to JeJu">
         </div>
-        <div class="centered-text">
-            반갑습니다. 오늘 어떤 하루를 보내고 계신가요?
-        </div>
-        <div class="centered-subtext">
-            당신의 기분에 맞는 제주 맛집을 추천해드리겠습니다.
-        </div>
-        <div class="centered-subtext last">
-            추천을 위해 몇 가지 질문에 답해주세요.
-        </div>
-        """,
+        """.replace("__IMG_LOGO__", _local_img("banner_logo.png")),
         unsafe_allow_html=True
     )
 
-    # 날짜, 시간대, 인원수 선택 위젯을 한 행에 배치
-    st.markdown(
-        """
-        <div class="box">
-            <h3>1. 언제, 누구와 방문할 예정이신가요?</h3>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-    # 3개의 열을 생성하여 위젯을 한 행에 배치
-    col1, col2, col3 = st.columns(3)
-
-    # '선택 안함' 옵션을 추가한 selectbox를 사용하여 날짜 선택 유무 결정
-    with col1:
-        st.markdown("<div class='custom-label'>날짜를 선택해주세요.</div>", unsafe_allow_html=True)
-        date_option = st.selectbox("", ["선택 안함", "날짜 선택"])
-
-        # 선택한 옵션은 selected_date, 이를 요일로 변환해 selected_weekday에 저장
-        if date_option == "날짜 선택":
-            weekdays = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
-            selected_date = st.date_input("")
-            st.session_state.selected_date = selected_date
-            selected_weekday = weekdays[selected_date.weekday()]
-        # 선택안함 시 빈칸으로 저장
-        else:
-            selected_weekday = None
-        st.session_state.selected_weekday = selected_weekday
-
-    # 시간대 선택 및 저장, 선택 안함 시 빈칸
-    with col2:
-        st.markdown("<div class='custom-label'>시간대를 선택해주세요.</div>", unsafe_allow_html=True)
-        time_slot = st.selectbox(
-            "", 
-            ("선택 안함", "아침", "점심", "오후", "저녁", "밤")
-        )
-        if time_slot == "선택 안함":
-            time_slot = ""
-        st.session_state.time_slot = time_slot
-
-    # 인원수 선택 및 저장, 선택 안함 시 빈칸
-    with col3:
-        st.markdown("<div class='custom-label'>인원수를 선택해주세요.</div>", unsafe_allow_html=True)
-        members_num = st.selectbox(
-            "", 
-            ("선택 안함", "혼자", "2명", "3명", "4명 이상")
-        )
-        if members_num == "선택 안함":
-            members_num = ""
-        st.session_state.members_num = members_num
-
-
-    # 새 박스를 추가
-    st.markdown(
-        """
-        <div class="box-2">
-            <h3>2. 방문 목적이 무엇인가요?</h3>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-
-    # 방문목적 선택 및 저장, 선택 안함 시 빈칸 : 중앙에 selectbox를 배치
-    col_center = st.columns([1, 1, 1])
-    with col_center[1]:
-        visit_purpose = st.selectbox(
-            "",
-            ("선택 안함", "식사", "카페/디저트")
-        )
-        st.session_state.visit_purpose = visit_purpose
-        
-
-    st.markdown(
-        """
-        <div class="box-2">
-            <h4>3. 어디로 가시나요?</h4>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-    st.markdown(
-        """
-        <div class="centered-subtext first">
-            두 개 이상의 지역을 선택하실 경우, 차례대로 클릭해주세요.
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-    ####### 지도 구현 #######
-
-    # 선택된 지역을 저장할 리스트 생성 (세션 상태에서 관리)
-    if 'selected_regions' not in st.session_state:
-        st.session_state.selected_regions = []
-        
-    # 선택된 지역 텍스트를 위한 placeholder 생성
-    selected_region_text = st.empty()
-
-        
-    # 선택 초기화 버튼 클릭 시 선택된 지역 초기화
-    if st.button("↺"):
-        st.session_state.selected_regions = []
-        st.session_state.selected_regions.append('reset')
-        
-    
-    # 제주도 중심 좌표
-    jeju_center = [33.38, 126.6] # 기존 33.4996, 126.5312
-
-    # mapbox_token = st.secrets["MAPBOX_API_KEY"]
-    mapbox_token = mapbox_key
-
-    # 커스텀 Mapbox 스타일 URL 적용
-    mapbox_style = 'mapbox://styles/gina261/cm2f34dvz000g01pygoj0g41c'
-    custom_style_url = f'https://api.mapbox.com/styles/v1/gina261/cm2f34dvz000g01pygoj0g41c/tiles/{{z}}/{{x}}/{{y}}?access_token={mapbox_token}'
-
-    # Folium 지도 객체 생성
-    jeju_map = folium.Map(
-        location=jeju_center, 
-        zoom_start=9.8,
-        tiles=custom_style_url,
-        attr='Mapbox',
-        name='Mapbox Custom Style',
-        dragging=False,
-        zoom_control=False,
-        scrollWheelZoom=False,
-        doubleClickZoom=False
-    )
-
-    # Load GeoJSON data from GitHub link
-    geojson_url = 'https://raw.githubusercontent.com/gina261/bigcontest_genAI/main/geojson/jeju_edited.geojson'
-    geojson_data = requests.get(geojson_url).json()
-
-    # Add GeoJSON data to the map with interactive features
-    def on_click(feature):
-        return {
-            'fillColor': '#ff8015',
-            'color': 'black',
-            'weight': 2,
-            'fillOpacity': 0.6,
-            'highlight': True
-        }
-
-    geo_json = folium.GeoJson(
-        geojson_data,
-        name='jeju_districts',
-        style_function=lambda feature: {
-            'color': 'black',
-            'weight': 1,
-            'fillOpacity': 0,
-        },
-        highlight_function=on_click,
-        tooltip=folium.GeoJsonTooltip(
-            fields=['adm_nm'],  # Ensure that 'adm_nm' is the field name for the region name
-            aliases=['Region'],
-            localize=True
-        )
-    ).add_to(jeju_map)
-
-    # Streamlit에서 지도 표시
-    st_data = st_folium(jeju_map, width=800, height=400)
-    
-    # 선택된 지역 이름을 처리        
-    def selected_region_format(region): # 제주특별자치도 서귀포시 남원읍
-        region_parts = region.split(' ')
-        if region_parts[0] == "제주특별자치도" and len(region_parts) >= 3:
-            return region_parts[1] + " " + region_parts[2]
-        else:
-            return region
-        
-    def display_format(region): # 서귀포시 남원읍, 제주시 (제주특별자치도 북부)
-        region_parts = region.split(' ')
-        if len(region_parts) == 2:
-            return region_parts[1]
-        else:
-            return region_parts[0]    
-
-    # 선택한 지역을 가져오기
-    if st_data and st_data.get('last_active_drawing'):
-        selected_region = st_data['last_active_drawing']['properties']['adm_nm']
-
-        # 지역이 이미 선택된 리스트에 없으면 추가
-        if selected_region_format(selected_region) not in st.session_state.selected_regions:
-            st.session_state.selected_regions.append(selected_region_format(selected_region))
-            
-    
-    st.session_state.selected_regions = [i for i in st.session_state.selected_regions]
-        
-    if st.session_state.selected_regions:
-        if st.session_state.selected_regions[0] == 'reset':
-            st.session_state.selected_regions = st.session_state.selected_regions[2:]
-            
-        
-    selected_regions_display = ", ".join([display_format(region) for region in st.session_state.selected_regions])
-
-    # 선택된 지역 업데이트
-    if selected_regions_display:
-        selected_region_text.markdown(
-            f"""
-            <div class="box_whatIsSelected">
-                <span class="region-label">선택된 지역:&nbsp;</span> <span class="region-names">{selected_regions_display}</span>
-            </div>
-            """,
-            unsafe_allow_html=True
-        )
-    else:
-        # 선택된 지역이 없을 때 텍스트 표시
-        selected_region_text.markdown(
+    if st.session_state.step == 0:
+        st.markdown(
             """
-            <div class="box_whatIsSelected">
-                선택된 지역 없음
+            <div class="centered-text">
+                반갑습니다. 오늘 어떤 하루를 보내고 계신가요?
+            </div>
+            <div class="centered-subtext">
+                당신의 기분에 맞는 제주 맛집을 추천해드리겠습니다.
+            </div>
+            <div class="centered-subtext last">
+                추천을 위해 몇 가지 질문에 답해주세요.
             </div>
             """,
             unsafe_allow_html=True
         )
+        with st.container(key="start_btn"):
+            st.button("시작하기 ⇨", on_click=go_step, args=(1,), key="go1")
+    else:
+        st.markdown(
+            f'<div class="step-indicator">{st.session_state.step} / {STEP_LAST}</div>',
+            unsafe_allow_html=True
+        )
+
+
+    if st.session_state.step == 1:
+        # 날짜, 시간대, 인원수 선택 위젯을 한 행에 배치
+        st.markdown(
+            """
+            <div class="box">
+                <h3>1. 언제, 누구와 방문할 예정이신가요?</h3>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        # 3개의 열을 생성하여 위젯을 한 행에 배치
+        col1, col2, col3 = st.columns(3)
+
+        # '선택 안함' 옵션을 추가한 selectbox를 사용하여 날짜 선택 유무 결정
+        with col1:
+            st.markdown("<div class='custom-label'>날짜를 선택해주세요.</div>", unsafe_allow_html=True)
+            _date_opts = ["선택 안함", "날짜 선택"]
+            date_option = st.selectbox(
+                "방문 날짜 선택 여부", _date_opts,
+                index=1 if st.session_state.get("selected_date") else 0,
+                label_visibility="collapsed")
+
+            # 선택한 옵션은 selected_date, 이를 요일로 변환해 selected_weekday에 저장
+            if date_option == "날짜 선택":
+                weekdays = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
+                # 방문 예정일이므로 지난 날짜는 고를 수 없게 한다
+                _kept_date = st.session_state.get("selected_date")
+                selected_date = st.date_input(
+                    "방문 날짜", min_value=datetime.date.today(),
+                    value=_kept_date if _kept_date else datetime.date.today(),
+                    label_visibility="collapsed")
+                st.session_state.selected_date = selected_date
+                selected_weekday = weekdays[selected_date.weekday()]
+            # 선택안함 시 빈칸으로 저장
+            else:
+                selected_weekday = None
+                # 날짜를 골랐다가 '선택 안함'으로 되돌리면 이전 날짜가 남아 채팅에 쓰이던 문제
+                st.session_state.selected_date = None
+            st.session_state.selected_weekday = selected_weekday
+
+        # 시간대 선택 및 저장, 선택 안함 시 빈칸
+        with col2:
+            st.markdown("<div class='custom-label'>시간대를 선택해주세요.</div>", unsafe_allow_html=True)
+            _time_opts = ["선택 안함", "아침", "점심", "오후", "저녁", "밤"]
+            time_slot = st.selectbox(
+                "시간대", _time_opts,
+                index=kept(_time_opts, "time_slot"),
+                label_visibility="collapsed"
+            )
+            if time_slot == "선택 안함":
+                time_slot = ""
+            st.session_state.time_slot = time_slot
+
+        # 인원수 선택 및 저장, 선택 안함 시 빈칸
+        with col3:
+            st.markdown("<div class='custom-label'>인원수를 선택해주세요.</div>", unsafe_allow_html=True)
+            _member_opts = ["선택 안함", "혼자", "2명", "3명", "4명 이상"]
+            members_num = st.selectbox(
+                "인원수", _member_opts,
+                index=kept(_member_opts, "members_num"),
+                label_visibility="collapsed"
+            )
+            if members_num == "선택 안함":
+                members_num = ""
+            st.session_state.members_num = members_num
+
+        st.markdown('<div class="spacing-50px"></div>', unsafe_allow_html=True)
+        step_nav(prev_label="⇦ 처음으로")
+
+    if st.session_state.step == 2:
+        # 새 박스를 추가
+        st.markdown(
+            """
+            <div class="box-2">
+                <h3>2. 방문 목적이 무엇인가요?</h3>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+
+        # 방문목적 선택 및 저장, 선택 안함 시 빈칸 : 중앙에 selectbox를 배치
+        col_center = st.columns([1, 1, 1])
+        with col_center[1]:
+            _purpose_opts = ["선택 안함", "식사", "카페/디저트"]
+            visit_purpose = st.selectbox(
+                "방문 목적", _purpose_opts,
+                index=kept(_purpose_opts, "visit_purpose"),
+                label_visibility="collapsed"
+            )
+            st.session_state.visit_purpose = visit_purpose
+
+        st.markdown('<div class="spacing-50px"></div>', unsafe_allow_html=True)
+        step_nav()
+
+    if st.session_state.step == 3:
+        st.markdown(
+            """
+            <div class="box-2">
+                <h4>3. 어디로 가시나요?</h4>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        st.markdown(
+            """
+            <div class="centered-subtext first">
+                두 개 이상의 지역을 선택하실 경우, 차례대로 클릭해주세요. 다시 클릭하면 선택이 풀립니다.
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+        ####### 지도 구현 #######
+
+        # 선택된 지역을 저장할 리스트 생성 (세션 상태에서 관리)
+        if 'selected_regions' not in st.session_state:
+            st.session_state.selected_regions = []
         
-    st.markdown('<div class="spacing-100px"></div>', unsafe_allow_html=True)
+        # 선택된 지역 텍스트를 위한 placeholder 생성
+        selected_region_text = st.empty()
+
         
-    st.markdown(
-        """
-        <div class="box_chatshape">
-            감사합니다! 이제&nbsp<span class="text-bold">제주의 멋진 곳</span>을 추천해드리겠습니다☺️ 오른쪽 버튼을 두 번 눌러주세요&nbsp→
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+        # 선택 초기화 버튼: 목록만 비운다. 마지막 클릭 기록(last_map_click)은 남겨 두어
+        # 지도가 돌려주는 '마지막 클릭'이 다시 추가되지 않게 한다.
+        # (예전엔 'reset' 표시를 넣고 두 칸을 잘라냈는데, 다른 위젯을 건드려 화면이 다시 그려지면
+        #  지도가 여전히 마지막 클릭 지역을 돌려줘서 초기화한 지역이 되살아났다.
+        #  그래서 초기화 후 마지막에 고른 지역 하나로만 추천되는 문제가 있었다.)
+        if st.button("↺"):
+            st.session_state.selected_regions = []
+        
     
-    if st.button("채팅 시작"):
-        go_to_next_page()
+        # 제주도 중심 좌표
+        jeju_center = [33.38, 126.6] # 기존 33.4996, 126.5312
+
+        # mapbox_token = st.secrets["MAPBOX_API_KEY"]
+        mapbox_token = mapbox_key
+
+        # 커스텀 Mapbox 스타일 URL 적용
+        mapbox_style = 'mapbox://styles/gina261/cm2f34dvz000g01pygoj0g41c'
+        custom_style_url = f'https://api.mapbox.com/styles/v1/gina261/cm2f34dvz000g01pygoj0g41c/tiles/{{z}}/{{x}}/{{y}}?access_token={mapbox_token}'
+        # 토큰이 없으면(Secrets 에 MAPBOX_TOKEN 을 안 넣었으면) 무료 기본 지도로 그린다
+        if not mapbox_token:
+            custom_style_url = 'CartoDB positron'
+
+        # Folium 지도 객체 생성
+        jeju_map = folium.Map(
+            location=jeju_center, 
+            zoom_start=9.8,
+            tiles=custom_style_url,
+            attr='Mapbox' if mapbox_token else None,
+            name='Mapbox Custom Style',
+            dragging=False,
+            zoom_control=False,
+            scrollWheelZoom=False,
+            doubleClickZoom=False
+        )
+
+        # geojson 은 레포 안에 있다. 외부에서 매번 받아오면 그 저장소가 사라지거나
+        # 발표장 네트워크가 막혔을 때 지도가 통째로 깨진다.
+        _geojson_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                     "geojson", "jeju_edited.geojson")
+        with open(_geojson_path, encoding="utf-8") as _f:
+            geojson_data = json.load(_f)
+
+        # Add GeoJSON data to the map with interactive features
+        def on_click(feature):
+            return {
+                'fillColor': '#ff8015',
+                'color': 'black',
+                'weight': 2,
+                'fillOpacity': 0.6,
+                'highlight': True
+            }
+
+        # 선택된 지역 이름을 처리        
+        def selected_region_format(region): # 제주특별자치도 서귀포시 남원읍
+            region_parts = region.split(' ')
+            if region_parts[0] == "제주특별자치도" and len(region_parts) >= 3:
+                return region_parts[1] + " " + region_parts[2]
+            else:
+                return region
         
-    st.markdown('<div class="spacing-50px"></div>', unsafe_allow_html=True)
+        def display_format(region): # 서귀포시 남원읍, 제주시 (제주특별자치도 북부)
+            region_parts = region.split(' ')
+            if len(region_parts) == 2:
+                return region_parts[1]
+            else:
+                return region_parts[0]    
+
+        # 바탕 지도(경계선)는 선택과 상관없이 항상 같게 그린다. 선택에 따라 지도 자체가 바뀌면
+        # st_folium 이 지도를 통째로 다시 불러와 깜빡이고, 그 사이 클릭이 사라지기도 했다.
+        geo_json = folium.GeoJson(
+            geojson_data,
+            name='jeju_districts',
+            style_function=lambda feature: {'color': 'black', 'weight': 1, 'fillOpacity': 0},
+            highlight_function=on_click,
+            tooltip=folium.GeoJsonTooltip(
+                fields=['adm_nm'],  # Ensure that 'adm_nm' is the field name for the region name
+                aliases=['지역'],
+                localize=True
+            )
+        ).add_to(jeju_map)
+
+        # 선택된 지역만 주황색으로 칠한 층. 바탕 지도와 따로 넘기면(feature_group_to_add)
+        # 지도를 다시 불러오지 않고 이 층만 바뀐다.
+        selected_layer = folium.FeatureGroup(name="selected")
+        _selected = [f for f in geojson_data["features"]
+                     if selected_region_format(f["properties"]["adm_nm"]) in st.session_state.selected_regions]
+        if _selected:
+            folium.GeoJson(
+                {"type": "FeatureCollection", "features": _selected},
+                style_function=lambda feature: {'color': 'black', 'weight': 2,
+                                                'fillColor': '#ff8015', 'fillOpacity': 0.55},
+            ).add_to(selected_layer)
+
+        # Streamlit에서 지도 표시
+        st_data = st_folium(jeju_map, width=800, height=400, key="jeju_map",
+                            feature_group_to_add=selected_layer,
+                            returned_objects=["last_clicked"])
+
+        # 선택한 지역을 가져오기
+        # 클릭한 좌표가 어느 지역 안에 있는지 직접 계산한다. 예전엔 '마지막으로 강조된 지역'
+        # (last_active_drawing)을 썼는데, 바다처럼 지역 밖을 클릭해도 이전 지역 값이 그대로 남아 있어
+        # 그 지역이 선택/해제되는 등 지도가 불안정했다.
+        # 같은 클릭을 두 번 처리하지 않도록 좌표를 기억해 두고, 새 클릭일 때만 반영한다.
+        # 이미 고른 지역을 다시 클릭하면 선택이 풀린다.
+        clicked = (st_data or {}).get('last_clicked')
+        if clicked:
+            click = (clicked.get('lat'), clicked.get('lng'))
+            if click != st.session_state.get('last_map_click'):
+                st.session_state.last_map_click = click
+                region = region_at(geojson_data, click[0], click[1])
+                if region:
+                    region = selected_region_format(region)
+                    if region in st.session_state.selected_regions:
+                        st.session_state.selected_regions.remove(region)
+                    else:
+                        st.session_state.selected_regions.append(region)
+                    st.rerun()      # 선택 표시와 지도 색을 바로 반영
+
+        
+        selected_regions_display = ", ".join([display_format(region) for region in st.session_state.selected_regions])
+
+        # 선택된 지역 업데이트
+        if selected_regions_display:
+            selected_region_text.markdown(
+                f"""
+                <div class="box_whatIsSelected">
+                    <span class="region-label">선택된 지역:&nbsp;</span> <span class="region-names">{selected_regions_display}</span>
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+        else:
+            # 선택된 지역이 없을 때 텍스트 표시
+            selected_region_text.markdown(
+                """
+                <div class="box_whatIsSelected">
+                    선택된 지역 없음
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+        
+        # '이전'은 아래 '채팅 시작' 줄(sticky) 안에 두면 그 줄의 배치를 흐뜨리므로 지도 밑에 둔다.
+        _back, _ = st.columns([1, 3])
+        with _back:
+            st.button("⇦ 이전", on_click=go_step, args=(2,), key="prev3")
+
+        st.markdown('<div class="spacing-50px"></div>', unsafe_allow_html=True)
+
+        # 안내 문구와 버튼을 한 컨테이너로 묶어 화면 아래에 붙인다(CSS .st-key-start_bar)
+        with st.container(key="start_bar"):
+            st.markdown(
+                """
+                <div class="box_chatshape">
+                    감사합니다! 이제&nbsp<span class="text-bold">제주의 멋진 곳</span>을 추천해드리겠습니다☺️ 오른쪽 버튼을 눌러주세요&nbsp→
+                </div>
+                """,
+                unsafe_allow_html=True
+            )
+            # 클릭 후에 페이지 값을 바꾸면 이번 실행은 이미 끝난 뒤라 한 번 더 눌러야 넘어갔다.
+            # on_click 은 다시 실행되기 전에 불리므로 한 번에 넘어간다.
+            st.button("채팅 시작", on_click=go_to_next_page)
+        
+        st.markdown('<div class="spacing-50px"></div>', unsafe_allow_html=True)
 
 
 
@@ -617,8 +870,8 @@ elif st.session_state.page == 'next_page':
     # GEMINI_API_KEY = st.secrets["GEMINI_API_KEY"]
     
     # 프로필 이미지 설정
-    assistant_avatar = "https://github.com/gina261/bigcontest_genAI/blob/main/images/chatbot_assistant.png?raw=true"
-    user_avatar = "https://github.com/gina261/bigcontest_genAI/blob/main/images/chatbot_user.png?raw=true"
+    assistant_avatar = _local_img("chatbot_assistant.png")
+    user_avatar = _local_img("chatbot_user.png")
     
     # 기본 배경 설정
     st.markdown(
@@ -653,9 +906,16 @@ elif st.session_state.page == 'next_page':
             object-fit: cover;  /* 이미지 비율 유지하면서 크기 조정 */
         }
         
-        /* User 아바타 이미지 */
-        div[data-testid="stChatMessage"] > img[alt="user avatar"] {
-            order: 1;
+        /* 사용자 메시지는 오른쪽에 (아바타도 오른쪽 끝)
+           예전엔 img[alt="user avatar"] 로 찾았는데 지금 Streamlit 은 alt 가 비어 있어
+           안 맞았다. 말풍선의 aria-label 로 사용자 메시지 줄을 찾는다. */
+        div[data-testid="stChatMessage"]:has([aria-label="Chat message from user"]) {
+            flex-direction: row-reverse;
+        }
+        div[data-testid="stChatMessageContent"][aria-label="Chat message from user"] {
+            flex: 0 1 auto;
+            max-width: 75%;
+            margin-left: auto !important;
         }
         
         div[data-testid="stChatMessage"] {
@@ -721,6 +981,12 @@ elif st.session_state.page == 'next_page':
         div [data-testid="stChatInput"] {
             background-color: #ffefcc;
         }
+        /* 하단 입력창 띠 (예전 st-emotion-cache-* 클래스는 버전마다 바뀌어 안 맞는다) */
+        div [data-testid="stBottom"],
+        div [data-testid="stBottom"] > div,
+        div [data-testid="stBottomBlockContainer"] {
+            background-color: #ffefcc !important;
+        }
         div [data-testid="stBottomBlockContainer"] {
             padding: 1rem 1rem 30px;
         }
@@ -737,7 +1003,11 @@ elif st.session_state.page == 'next_page':
         button[kind="secondary"]:hover {
             color: #ee8124;
         }
+        div [data-testid="stButton"] button {
+            width: auto !important;
+        }
         div [data-testid="stButton"] {
+            width: auto !important;
             position: fixed;
             top: 80px;
             left: 10px;
@@ -752,6 +1022,16 @@ elif st.session_state.page == 'next_page':
             top: 150px;
             left: 20px;
             width: 250px;
+        }
+        /* 고정 질문 칸은 화면 왼쪽(20~270px)에 떠 있다. 브라우저 폭이 좁아지면 가운데 정렬된
+           채팅 영역이 왼쪽으로 와서 그 칸과 겹쳤다. 겹칠 폭에서는 채팅 영역을 칸 오른쪽으로 민다. */
+        @media (max-width: 1320px) {
+            [data-testid="stMainBlockContainer"],
+            [data-testid="stBottomBlockContainer"] {
+                margin-left: 290px !important;
+                margin-right: 16px !important;
+                max-width: calc(100vw - 320px) !important;
+            }
         }
         .st-emotion-cache-1h9usn1 {
             border-style: none;
@@ -828,9 +1108,11 @@ elif st.session_state.page == 'next_page':
         avatar = user_avatar if message["role"] == "user" else assistant_avatar
         with st.chat_message(message["role"], avatar=avatar):
             st.write(message["content"],unsafe_allow_html=True)
+            if message.get("elapsed") is not None:
+                st.caption(f"⏱ 응답 시간 {message['elapsed']:.1f}초")
 
  
-    if prompt := st.chat_input():
+    if prompt := st.chat_input("오늘의 기분이나 상황을 입력해주세요"):
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user", avatar=user_avatar):
             st.write(prompt)
@@ -838,76 +1120,92 @@ elif st.session_state.page == 'next_page':
            
     # 사용자가 새로운 메시지를 입력한 후 응답 생성
     if st.session_state.messages[-1]["role"] != "assistant":
+        # 답할 질문은 대화 기록의 마지막 사용자 메시지에서 가져온다.
+        # chat_input 의 반환값(prompt)은 그 실행에서만 있어서, 답변을 만드는 도중 고정 질문을
+        # 바꾸는 등으로 화면이 다시 그려지면 prompt 가 없어 답변이 실패했다.
+        prompt = st.session_state.messages[-1]["content"]
         with st.chat_message("assistant", avatar=assistant_avatar):
-            # (Step 1) 1번, 2번 중 어느 질문인지 반환 [첫번째 gemini 호출]
-            which_csv = detect_emotion_and_context(prompt)
-            print("이 질문은" + which_csv)
+            t_start = time.perf_counter()
+            # show_time=True: 기다리는 동안 경과 시간(초)이 스피너 옆에 표시된다
+            with st.spinner("답변을 찾고 있어요...", show_time=True):
+                try:
+                    # (Step 1) 1번, 2번 중 어느 질문인지 반환 [첫번째 gemini 호출]
+                    which_csv = detect_emotion_and_context(prompt)
+                    print("이 질문은" + which_csv)
 
-            with st.spinner("Thinking..."):
-                # (Step 2) 2번 질문일 경우 (추천형 질문)
-                if int(which_csv[0]) == 2:
-                    # (2-1) 고정질문 (방문지역, 방문목적) 기준으로 필터링
-                    fixed_filtered = filter_fixed_address_purpose(st.session_state.selected_regions, st.session_state.visit_purpose, text2_df)
+                    # (Step 2) 2번 질문일 경우 (추천형 질문)
+                    # 분류 결과 맨 앞의 숫자로 판단한다. "1", "1번", " 1\n..." 모두 처리하고,
+                    # 숫자가 없으면 추천형(2)으로 보낸다. (int(which_csv[0]) 은 "이 질문은 2" 같은 답에서 멈췄다)
+                    # 앞에 붙는 마크다운 기호(**1**, # 1, > 1, `1`)도 건너뛴다
+                    m = re.match(r"[\s*#>`'\"]*([12])", which_csv)
+                    route = int(m.group(1)) if m else 2
+                    if route == 2:
+                        # (2-1) 고정질문 (방문지역, 방문목적) 기준으로 필터링
+                        fixed_filtered = filter_fixed_address_purpose(st.session_state.selected_regions, st.session_state.visit_purpose, text2_df)
 
-                    # (2-2) 고정질문 (날짜, 시간, 인원수) 기준으로 사용자 질문 수정
-                    weekdays = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
+                        # (2-2) 고정질문 (날짜, 시간, 인원수) 기준으로 사용자 질문 수정
+                        weekdays = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일']
                     
-                    if st.session_state.selected_date == None:
-                        st.session_state.selected_weekday = ""
-                    else:
-                        st.session_state.selected_weekday = weekdays[st.session_state.selected_date.weekday()]
+                        if st.session_state.selected_date == None:
+                            st.session_state.selected_weekday = ""
+                        else:
+                            st.session_state.selected_weekday = weekdays[st.session_state.selected_date.weekday()]
                     
-                    print(f'날짜,시간,인원수: {st.session_state.selected_weekday}, {st.session_state.time_slot}, {st.session_state.members_num}')
-                    prompt = filter_fixed_datetime_members(st.session_state.selected_weekday, st.session_state.time_slot, st.session_state.members_num, prompt)
+                        print(f'날짜,시간,인원수: {st.session_state.selected_weekday}, {st.session_state.time_slot}, {st.session_state.members_num}')
+                        prompt = filter_fixed_datetime_members(st.session_state.selected_weekday, st.session_state.time_slot, st.session_state.members_num, prompt)
 
-                    # (2-3) FAISS 검색을 통해 유사도가 높은 15가지 레스토랑 추출
-                    top_15 = text2faiss(prompt, fixed_filtered) 
-                    print(f'faiss 추출 개수: {len(top_15)}')
-                    print(f'faiss 추천된 데이터 : {top_15["restaurant_name"]}')
+                        # (2-3) FAISS 검색을 통해 유사도가 높은 15가지 레스토랑 추출
+                        top_15 = text2faiss(prompt, fixed_filtered)
+                        print(f'faiss 추출 개수: {len(top_15)}')
+                        print(f'faiss 추천된 데이터 : {top_15["restaurant_name"]}')
 
-                    # (2-4) gemini 호출을 통해 추출된 15개의 레스토랑 중 추천 [두번째 gemini 호출]
-                    response = recommend_restaurant_from_subset(prompt, top_15)
-                    print(response)
-
-                # (Step 3) 1번 질문일 경우 (검색형 질문)
-                else: 
-                    # (3-1) 신한카드 데이터에 고정질문 (방문지역, 방문 목적 기준으로)
-                    print(f'고정질문: {st.session_state.selected_regions, st.session_state.visit_purpose}')
-
-                    if st.session_state.selected_regions == []:
-                        filtered_df = df.copy()
-                    else:
-                        filtered_df = df[df['address_map'].apply(lambda x: isinstance(x, str) and any(addr in x for addr in st.session_state.selected_regions))]
-                        print(f'지역 필터링 완료, 길이: {len(filtered_df)}')
-
-                    if st.session_state.visit_purpose != '선택 안함':
-                        filtered_df = filtered_df[filtered_df['목적'] == st.session_state.visit_purpose]
-
-
-                    # (3-1) sql 쿼리 반환 [두번째 gemini 호출]
-                    sql_query = convert_question_to_sql(which_csv)
-                    print(f"Generated SQL Query: {sql_query}")
-                    # (2-2) sql 쿼리 적용 및 결과 반환
-
-                    sql_results = execute_sql_query_on_df(sql_query, filtered_df)
-
-                    # (2-3) 반환된 데이터가 없을 시 faiss 적용, 있다면 그대로 gemini 호출 [세번째 gemini 호출]
-
-                    if sql_results.empty:
-                        print("SQL query failed or returned no results. Falling back to FAISS.")
-
-                        filtered_fix= filter_fixed_address_purpose_text1(st.session_state.selected_regions, st.session_state.visit_purpose, df)
-                        
-                        embeddings_path = config['faiss']['embeddings_path'] 
-
-                        embeddings = np.load(embeddings_path)
-                        response = generate_response_with_faiss(prompt, filtered_fix, embeddings, model, embed_text)
-                        print(response)
-                    else:
-                        response = generate_gemini_response_from_results(sql_results, prompt)
+                        # (2-4) gemini 호출을 통해 추출된 15개의 레스토랑 중 추천 [두번째 gemini 호출]
+                        response = recommend_restaurant_from_subset(prompt, top_15)
                         print(response)
 
-            
+                    # (Step 3) 1번 질문일 경우 (검색형 질문)
+                    else: 
+                        # (3-1) 신한카드 데이터에 고정질문 (방문지역, 방문 목적 기준으로)
+                        print(f'고정질문: {st.session_state.selected_regions, st.session_state.visit_purpose}')
+
+                        if st.session_state.selected_regions == []:
+                            filtered_df = df.copy()
+                        else:
+                            filtered_df = df[df['address_map'].apply(lambda x: isinstance(x, str) and any(addr in x for addr in st.session_state.selected_regions))]
+                            print(f'지역 필터링 완료, 길이: {len(filtered_df)}')
+
+                        if st.session_state.visit_purpose != '선택 안함':
+                            filtered_df = filtered_df[filtered_df['목적'] == st.session_state.visit_purpose]
+
+
+                        # (3-1) sql 쿼리 반환 [두번째 gemini 호출]
+                        sql_query = convert_question_to_sql(which_csv)
+                        print(f"Generated SQL Query: {sql_query}")
+                        # (2-2) sql 쿼리 적용 및 결과 반환
+
+                        sql_results = execute_sql_query_on_df(sql_query, filtered_df)
+
+                        # (2-3) 반환된 데이터가 없을 시 faiss 적용, 있다면 그대로 gemini 호출 [세번째 gemini 호출]
+
+                        if sql_results.empty:
+                            print("SQL query failed or returned no results. Falling back to FAISS.")
+
+                            filtered_fix = filter_fixed_address_purpose_text1(st.session_state.selected_regions, st.session_state.visit_purpose, df)
+                            embeddings_path = os.path.join(
+                                os.path.dirname(os.path.abspath(__file__)),
+                                config['faiss']['embeddings_path'])
+                            embeddings = load_text1_embeddings(embeddings_path)
+                            response = generate_response_with_faiss(prompt, filtered_fix, embeddings, model, embed_text)
+                            print(response)
+                        else:
+                            response = generate_gemini_response_from_results(sql_results, prompt)
+                            print(response)
+                except Exception as e:
+                    # API 키 오류·서버 혼잡(503)·사용량 초과(429) 등으로 LLM 호출이 실패하면
+                    # 빨간 오류 화면(트레이스백) 대신 안내 문구를 보여주고, 자세한 내용은 터미널에 남긴다.
+                    print(f"[error] {type(e).__name__}: {e}")
+                    response = llm_error_message(e)
+
                 placeholder = st.empty()
                 full_response = ''
                 
@@ -918,24 +1216,27 @@ elif st.session_state.page == 'next_page':
                     full_response = response.text # response 객체에서 텍스트 부분 추출
                 
                 placeholder.markdown(full_response,unsafe_allow_html=True)
-        message = {"role": "assistant", "content": full_response}
+            elapsed = time.perf_counter() - t_start
+            st.caption(f"⏱ 응답 시간 {elapsed:.1f}초")
+            print(f"응답 시간: {elapsed:.1f}초")
+        message = {"role": "assistant", "content": full_response, "elapsed": elapsed}
         st.session_state.messages.append(message)
         
 
     # 뒤로가기 버튼 클릭 시 초기화 함수
     def go_to_previous():
+        st.session_state.step = 0
         # 메인 페이지로 이동
         st.session_state.page = 'main'
         st.session_state.selected_regions = []
         st.session_state.selected_date = None
         st.session_state.messages = [{"role": "assistant", "content": "오늘의 기분이나 상황을 입력해주세요. 그에 맞는 제주의 멋진 곳을 추천해드립니다."}]  # 채팅 기록 초기화
-        
-        # 대화 기록 초기화
-        # clear_chat_history()
+        # LLM 에 넣는 이전 대화도 지운다. 화면만 지우고 이걸 남겨두면
+        # 새로 시작한 대화에 지난 질문·답변이 섞여 들어갔다.
+        st.session_state.multi_turn_context = []
 
     # 뒤로가기 버튼 생성
-    if st.button("⇦ 뒤로"):
-        go_to_previous()
+    st.button("⇦ 뒤로", on_click=go_to_previous)
 
 
 
@@ -967,18 +1268,27 @@ elif st.session_state.page == 'next_page':
             st.session_state.selected_date = None
         if st.session_state.selected_date != None:
             date_option = st.selectbox(
-                "", 
+                "날짜 선택 여부",
                 ["선택 안함", "날짜 선택"],
-                index=1
+                index=1,
+                label_visibility="collapsed"
             )
         else:
             date_option = st.selectbox(
-                "",
+                "날짜 선택 여부",
                 ["선택 안함", "날짜 선택"],
-                index=0
+                index=0,
+                label_visibility="collapsed"
             )
         if date_option == "날짜 선택":
-            st.session_state.selected_date = st.date_input("", st.session_state.selected_date)
+            # 값이 None 이면 날짜 칸이 비어 None 을 돌려주고, 그러면 다음 실행에서
+            # 위 selectbox 가 '선택 안함'으로 돌아가 버린다. 비어 있으면 오늘 날짜로 시작한다.
+            import datetime
+            st.session_state.selected_date = st.date_input(
+                "방문 날짜",
+                st.session_state.selected_date or datetime.date.today(),
+                label_visibility="collapsed"
+            )
         else:
             st.session_state.selected_date = None
             
@@ -996,9 +1306,10 @@ elif st.session_state.page == 'next_page':
             st.session_state.time_slot = "선택 안함"
 
         time_slot = st.selectbox(
-            "",
+            "시간대",
             ("선택 안함", "아침", "점심", "오후", "저녁", "밤"),
-            index=["선택 안함", "아침", "점심", "오후", "저녁", "밤"].index(st.session_state.time_slot)
+            index=["선택 안함", "아침", "점심", "오후", "저녁", "밤"].index(st.session_state.time_slot),
+            label_visibility="collapsed"
         )
         if time_slot == "선택 안함":
             time_slot = ""
@@ -1018,9 +1329,10 @@ elif st.session_state.page == 'next_page':
             st.session_state.members_num = "선택 안함"
         
         members_num = st.selectbox(
-            "",
+            "인원수",
             ("선택 안함", "혼자", "2명", "3명", "4명 이상"),
-            index=["선택 안함", "혼자", "2명", "3명", "4명 이상"].index(st.session_state.members_num)
+            index=["선택 안함", "혼자", "2명", "3명", "4명 이상"].index(st.session_state.members_num),
+            label_visibility="collapsed"
         )
         if members_num == "선택 안함":
             members_num = ""
@@ -1039,9 +1351,10 @@ elif st.session_state.page == 'next_page':
             st.session_state.visit_purpose = "선택 안함"
             
         st.session_state.visit_purpose = st.selectbox(
-            "",
+            "방문 목적",
             ("선택 안함", "식사", "카페/디저트"),
-            index=["선택 안함", "식사", "카페/디저트"].index(st.session_state.visit_purpose)
+            index=["선택 안함", "식사", "카페/디저트"].index(st.session_state.visit_purpose),
+            label_visibility="collapsed"
         )
         
         
@@ -1054,11 +1367,13 @@ elif st.session_state.page == 'next_page':
             unsafe_allow_html=True
         )
         # 지역 확인 및 수정
-        regions_list = ["서귀포시 (제주특별자치도 남부)", "서귀포시 남원읍", "서귀포시 대정읍", "서귀포시 성산읍", "서귀포시 안덕면", "서귀포시 표선면", "제주시 (제주특별자치도 북부)", "제주시 구좌읍", "제주시 애월읍", "제주시 우도면", "제주시 조천읍", "제주시 한경면", "제주시 한림읍"]
+        regions_list = ["서귀포시 (제주특별자치도 남부)", "서귀포시 남원읍", "서귀포시 대정읍", "서귀포시 성산읍", "서귀포시 안덕면", "서귀포시 표선면", "제주시 (제주특별자치도 북부)", "제주시 구좌읍", "제주시 애월읍", "제주시 우도면", "제주시 조천읍", "제주시 추자면", "제주시 한경면", "제주시 한림읍"]
         tmp_selected = st.multiselect(
-            "",
+            "지역",
             regions_list,
-            default=st.session_state.selected_regions
+            # 목록에 없는 값이 기본값에 있으면 Streamlit 이 오류로 멈춘다 (예: 지도에서 고른 추자면)
+            default=[r for r in st.session_state.selected_regions if r in regions_list],
+            label_visibility="collapsed"
         )
         
         st.session_state.selected_regions = tmp_selected

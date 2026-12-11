@@ -1,7 +1,8 @@
 # Configuration settings for the application
 
 google_api:
-  api_key: "-"  # Replace with your actual Google API key
+  # [2026 배포용] 키는 여기 적지 말고 환경변수 GOOGLE_API_KEY (Streamlit Cloud Secrets) 로 넣는다
+  api_key: "-"
   
 device: "cuda" # or "cpu", depending on your setup
 
@@ -18,8 +19,13 @@ faiss:
   text2_embeddings: "modules/updated_text2_kakao_restaurant_embeddings.npy"
 
 model:
-  name: "gemini-1.5-flash"
+  # [2026 배포용] gemini-1.5-flash 는 2025-09 은퇴. 실패하면 fallback_names 순서로 재시도
+  name: "gemini-3.5-flash"
+  fallback_names: ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+                   "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-4-neon", "gemini-3.7-flash"]
   embedding_model_name: "jhgan/ko-sroberta-multitask" # Example embedding model
 
 mapbox:
-  mapbox_token: "pk.eyJ1IjoiZ2luYTI2MSIsImEiOiJjbTJmMnoydmswNG5qMmlwem5sZm42ZzZuIn0.TwUXGBwG-eBZUKeqDd0oEA"
+  # [2026 배포용] 토큰은 여기 적지 말고 환경변수 MAPBOX_TOKEN (Streamlit Cloud Secrets) 로 넣는다.
+  # 없으면 지도 배경을 무료 기본 지도(CartoDB)로 그린다. 지역 선택은 그대로 동작한다.
+  mapbox_token: ""
